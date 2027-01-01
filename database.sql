@@ -325,3 +325,81 @@ revoke all on function auction_private.auction_remove_player(text,bigint) from p
 grant execute on function public.auction_remove_player(text,bigint) to anon;
 grant execute on function auction_private.auction_remove_player(text,bigint) to anon;
 notify pgrst,'reload schema';
+
+-- Encrypted, organizer-only copying of private player links.
+alter table auction_private.auction_players add column if not exists token_cipher bytea;
+
+create or replace function auction_private.auction_add_player(p_password text,p_name text,p_token text)
+returns jsonb language plpgsql security definer set search_path = '' as $$
+declare v_name text;
+begin
+ perform pg_catalog.pg_advisory_xact_lock(790101);
+ if not auction_private.auction_admin_valid(p_password) then raise exception 'Wrong admin password'; end if;
+ v_name:=pg_catalog.btrim(coalesce(p_name,''));
+ if length(v_name)<2 or length(v_name)>40 then raise exception 'Player name must be 2–40 characters'; end if;
+ if coalesce(p_token,'') !~ '^[0-9a-f]{64}$' then raise exception 'Invalid personal token'; end if;
+ if exists(select 1 from auction_private.auction_players where lower(name)=lower(v_name)) then raise exception 'Player name already exists'; end if;
+ insert into auction_private.auction_players(name,token_hash,token_cipher)
+ values(v_name,pg_catalog.encode(extensions.digest(p_token,'sha256'),'hex'),extensions.pgp_sym_encrypt(p_token,p_password,'cipher-algo=aes256'));
+ return auction_private.auction_public_state();
+end $$;
+
+create or replace function auction_private.auction_rotate_link(p_password text,p_player_id bigint,p_new_token text)
+returns jsonb language plpgsql security definer set search_path = '' as $$
+begin
+ perform pg_catalog.pg_advisory_xact_lock(790101);
+ if not auction_private.auction_admin_valid(p_password) then raise exception 'Wrong admin password'; end if;
+ if coalesce(p_new_token,'') !~ '^[0-9a-f]{64}$' then raise exception 'Invalid personal token'; end if;
+ update auction_private.auction_players
+ set token_hash=pg_catalog.encode(extensions.digest(p_new_token,'sha256'),'hex'),
+     token_cipher=extensions.pgp_sym_encrypt(p_new_token,p_password,'cipher-algo=aes256')
+ where id=p_player_id;
+ if not found then raise exception 'Player not found'; end if;
+ return auction_private.auction_public_state();
+end $$;
+
+create or replace function auction_private.auction_copy_link(p_password text,p_player_id bigint)
+returns text language plpgsql security definer set search_path = '' as $$
+declare v_cipher bytea; v_token text; v_hash text;
+begin
+ perform pg_catalog.pg_advisory_xact_lock(790101);
+ if not auction_private.auction_admin_valid(p_password) then raise exception 'Wrong admin password'; end if;
+ select token_cipher,token_hash into v_cipher,v_hash from auction_private.auction_players where id=p_player_id;
+ if not found then raise exception 'Player not found'; end if;
+ if v_cipher is null then return null; end if;
+ begin
+   v_token:=extensions.pgp_sym_decrypt(v_cipher,p_password);
+ exception when others then
+   return null;
+ end;
+ if pg_catalog.encode(extensions.digest(v_token,'sha256'),'hex') <> v_hash then return null; end if;
+ return v_token;
+end $$;
+
+create or replace function auction_private.auction_store_existing_link(p_password text,p_player_id bigint,p_token text)
+returns boolean language plpgsql security definer set search_path = '' as $$
+begin
+ perform pg_catalog.pg_advisory_xact_lock(790101);
+ if not auction_private.auction_admin_valid(p_password) then raise exception 'Wrong admin password'; end if;
+ if coalesce(p_token,'') !~ '^[0-9a-f]{64}$' then raise exception 'Invalid personal link'; end if;
+ update auction_private.auction_players
+ set token_cipher=extensions.pgp_sym_encrypt(p_token,p_password,'cipher-algo=aes256')
+ where id=p_player_id and token_hash=pg_catalog.encode(extensions.digest(p_token,'sha256'),'hex');
+ if not found then raise exception 'This is not the current private link for this player'; end if;
+ return true;
+end $$;
+
+create or replace function public.auction_copy_link(p_password text,p_player_id bigint) returns text
+language sql security invoker set search_path = '' as $$ select auction_private.auction_copy_link(p_password,p_player_id); $$;
+revoke all on function public.auction_copy_link(text,bigint) from public,anon,authenticated;
+revoke all on function auction_private.auction_copy_link(text,bigint) from public,anon,authenticated;
+grant execute on function public.auction_copy_link(text,bigint) to anon;
+grant execute on function auction_private.auction_copy_link(text,bigint) to anon;
+
+create or replace function public.auction_store_existing_link(p_password text,p_player_id bigint,p_token text) returns boolean
+language sql security invoker set search_path = '' as $$ select auction_private.auction_store_existing_link(p_password,p_player_id,p_token); $$;
+revoke all on function public.auction_store_existing_link(text,bigint,text) from public,anon,authenticated;
+revoke all on function auction_private.auction_store_existing_link(text,bigint,text) from public,anon,authenticated;
+grant execute on function public.auction_store_existing_link(text,bigint,text) to anon;
+grant execute on function auction_private.auction_store_existing_link(text,bigint,text) to anon;
+notify pgrst,'reload schema';
