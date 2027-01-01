@@ -305,3 +305,23 @@ revoke all on function auction_private.auction_remove_faction(text,integer) from
 grant execute on function public.auction_remove_faction(text,integer) to anon;
 grant execute on function auction_private.auction_remove_faction(text,integer) to anon;
 notify pgrst,'reload schema';
+
+-- Organizer-only removal: claims cascade and the personal link becomes invalid.
+create or replace function auction_private.auction_remove_player(p_password text,p_player_id bigint)
+returns jsonb language plpgsql security definer set search_path = '' as $$
+begin
+ perform pg_catalog.pg_advisory_xact_lock(790101);
+ if not auction_private.auction_admin_valid(p_password) then raise exception 'Wrong admin password'; end if;
+ if (select locked from auction_private.auction_settings where singleton) then raise exception 'Unlock the auction before removing players'; end if;
+ delete from auction_private.auction_players where id=p_player_id;
+ if not found then raise exception 'Player not found'; end if;
+ return auction_private.auction_public_state();
+end $$;
+
+create or replace function public.auction_remove_player(p_password text,p_player_id bigint) returns jsonb
+language sql security invoker set search_path = '' as $$ select auction_private.auction_remove_player(p_password,p_player_id); $$;
+revoke all on function public.auction_remove_player(text,bigint) from public,anon,authenticated;
+revoke all on function auction_private.auction_remove_player(text,bigint) from public,anon,authenticated;
+grant execute on function public.auction_remove_player(text,bigint) to anon;
+grant execute on function auction_private.auction_remove_player(text,bigint) to anon;
+notify pgrst,'reload schema';
